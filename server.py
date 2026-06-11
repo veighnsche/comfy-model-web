@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 import asyncio
+import json
 import html
 import os
 import secrets
-import shlex
 import time
 from pathlib import Path
-from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
+from urllib.parse import parse_qsl, unquote, urlencode, urlparse, urlunparse
 
+from aiohttp import ClientSession, ClientTimeout
 from aiohttp import web
 
 
@@ -17,6 +18,23 @@ PORT = int(os.environ.get("COMFY_MODEL_WEB_PORT", "8199"))
 TOKEN_FILE = Path(os.environ.get("COMFY_MODEL_WEB_TOKEN_FILE", "/home/vince/ai/user/comfyui/model-web-token"))
 
 JOBS = {}
+MODEL_EXTENSIONS = {
+    ".safetensors",
+    ".ckpt",
+    ".pt",
+    ".pth",
+    ".bin",
+    ".gguf",
+    ".onnx",
+    ".vae",
+}
+TEXT_CONTENT_TYPES = {
+    "text/html",
+    "text/plain",
+    "application/json",
+    "application/xml",
+    "text/xml",
+}
 
 
 def ensure_token():
@@ -39,20 +57,102 @@ def valid_name(value):
     return value and "/" not in value and value not in {".", ".."}
 
 
-def add_query_token(url, token):
-    if not token:
-        return url
+def normalize_url(url):
     parsed = urlparse(url)
-    query = dict(parse_qsl(parsed.query, keep_blank_values=True))
-    query.setdefault("token", token)
-    return urlunparse(parsed._replace(query=urlencode(query)))
+    if parsed.netloc == "huggingface.co" and "/blob/" in parsed.path:
+        return urlunparse(parsed._replace(path=parsed.path.replace("/blob/", "/resolve/", 1)))
+    return url
 
 
 def infer_filename(url):
-    name = Path(urlparse(url).path).name
+    name = unquote(Path(urlparse(url).path).name)
     if not name or name in {"download", "models"}:
         return ""
     return name
+
+
+def parse_content_disposition(value):
+    if not value:
+        return ""
+    parts = [part.strip() for part in value.split(";")]
+    params = {}
+    for part in parts[1:]:
+        if "=" not in part:
+            continue
+        key, raw = part.split("=", 1)
+        params[key.lower()] = raw.strip().strip('"')
+    if "filename*" in params:
+        encoded = params["filename*"]
+        if "''" in encoded:
+            encoded = encoded.split("''", 1)[1]
+        return unquote(encoded)
+    return params.get("filename", "")
+
+
+def safe_filename(filename):
+    name = Path(filename).name.strip()
+    if not valid_name(name):
+        raise ValueError("Could not determine a safe filename for this URL")
+    return name
+
+
+def content_type_base(content_type):
+    return content_type.split(";", 1)[0].strip().lower()
+
+
+def looks_like_text_response(content_type, first_bytes):
+    base = content_type_base(content_type)
+    if base in TEXT_CONTENT_TYPES:
+        return True
+    prefix = first_bytes.lstrip()[:64].lower()
+    return prefix.startswith((b"<!doctype", b"<html", b"{", b"<?xml"))
+
+
+def validate_download(path, content_type, final_name=None):
+    with path.open("rb") as handle:
+        data = handle.read(4096)
+    suffix = Path(final_name or path.name).suffix.lower()
+    if suffix in MODEL_EXTENSIONS and looks_like_text_response(content_type, data):
+        raise ValueError(
+            "Downloaded response looks like HTML, JSON, XML, or plain text, not a model file"
+        )
+    if suffix == ".safetensors":
+        if path.stat().st_size < 16:
+            raise ValueError("Safetensors file is too small to be valid")
+        header_len = int.from_bytes(data[:8], "little", signed=False)
+        if header_len <= 0 or header_len > path.stat().st_size - 8:
+            raise ValueError("Safetensors header is invalid")
+        with path.open("rb") as handle:
+            handle.seek(8)
+            header = handle.read(header_len)
+        try:
+            json.loads(header.decode("utf-8"))
+        except Exception as exc:
+            raise ValueError("Safetensors header is not valid JSON") from exc
+
+
+def redact_url(url):
+    parsed = urlparse(url)
+    query = []
+    for key, value in parse_qsl(parsed.query, keep_blank_values=True):
+        if key.lower() in {"token", "api_key", "apikey", "access_token"}:
+            value = "REDACTED"
+        query.append((key, value))
+    return urlunparse(parsed._replace(query=urlencode(query)))
+
+
+async def preflight(session, url, hf_token):
+    headers = {}
+    if hf_token:
+        headers["Authorization"] = f"Bearer {hf_token}"
+    async with session.head(url, headers=headers, allow_redirects=True) as response:
+        response.raise_for_status()
+        return {
+            "final_url": str(response.url),
+            "content_type": response.headers.get("Content-Type", ""),
+            "content_length": response.headers.get("Content-Length", ""),
+            "filename": parse_content_disposition(response.headers.get("Content-Disposition")),
+        }
 
 
 def page(title, body):
@@ -101,13 +201,12 @@ async def index(request):
         f'<option value="{html.escape(t)}" {"selected" if t == selected else ""}>{html.escape(t)}</option>'
         for t in types
     )
-    token_url = f"{request.scheme}://{request.host}/civitai.user.js?token={APP_TOKEN}"
     body = f"""
 <h1>ComfyUI Model Downloader</h1>
 <form method="post" action="/download">
   <input type="hidden" name="app_token" value="{html.escape(APP_TOKEN)}">
   <label>Model URL
-    <textarea name="url" placeholder="https://civitai.com/api/download/models/... or https://huggingface.co/...">{html.escape(url)}</textarea>
+    <textarea name="url" placeholder="https://huggingface.co/owner/repo/blob/main/model.safetensors or any direct file URL">{html.escape(url)}</textarea>
   </label>
   <div class="row">
     <label>ComfyUI folder
@@ -118,9 +217,6 @@ async def index(request):
     </label>
   </div>
   <div class="row">
-    <label>Civitai API token, optional
-      <input name="civitai_token" type="password" autocomplete="off">
-    </label>
     <label>Hugging Face token, optional
       <input name="hf_token" type="password" autocomplete="off">
     </label>
@@ -128,10 +224,9 @@ async def index(request):
   <button type="submit">Download On GPU PC</button>
 </form>
 
-<h2>Remote Browser Helper</h2>
+<h2>URL Handling</h2>
 <div class="panel">
-  <p class="muted">Install this Tampermonkey/Violentmonkey userscript in the browser you use for Civitai. It adds forwarding for Civitai download links so the file lands on this GPU PC.</p>
-  <p><a href="{html.escape(token_url)}">Install Civitai forwarder userscript</a></p>
+  <p class="muted">Paste the URL you have. Hugging Face <code>/blob/</code> file pages are converted to downloadable <code>/resolve/</code> URLs automatically. The app rejects HTML/error pages saved as model files.</p>
   <p class="muted">Receiver URL: <code>{html.escape(request.scheme)}://{html.escape(request.host)}</code></p>
 </div>
 
@@ -150,11 +245,20 @@ def render_jobs():
     for job_id, job in sorted(JOBS.items(), key=lambda item: item[1]["created"], reverse=True):
         status_class = "ok" if job["status"] == "done" else "bad" if job["status"] == "failed" else ""
         log = html.escape("".join(job["log"])[-6000:])
+        details = []
+        if job.get("final_path"):
+            details.append(html.escape(job["final_path"]))
+        if job.get("bytes"):
+            details.append(f'{job["bytes"]:,} bytes')
+        if job.get("content_type"):
+            details.append(html.escape(job["content_type"]))
+        details_html = f'<div class="muted">{" · ".join(details)}</div>' if details else ""
         chunks.append(
             f"""<div class="job">
   <strong>{html.escape(job["filename"] or "(server filename)")}</strong>
   <span class="{status_class}">{html.escape(job["status"])}</span>
   <div class="muted">{html.escape(job["type"])} · {html.escape(job["target_dir"])}</div>
+  {details_html}
   <pre>{log}</pre>
 </div>"""
         )
@@ -170,13 +274,12 @@ async def download(request):
         url=(data.get("url") or "").strip(),
         mtype=(data.get("type") or "").strip(),
         filename=(data.get("filename") or "").strip(),
-        civitai_token=(data.get("civitai_token") or "").strip(),
         hf_token=(data.get("hf_token") or "").strip(),
     )
     raise web.HTTPSeeOther(f"/job/{job_id}")
 
 
-async def create_job(url, mtype, filename="", civitai_token="", hf_token=""):
+async def create_job(url, mtype, filename="", hf_token=""):
 
     if not url.startswith(("http://", "https://")):
         raise web.HTTPBadRequest(text="URL must start with http:// or https://")
@@ -185,9 +288,8 @@ async def create_job(url, mtype, filename="", civitai_token="", hf_token=""):
     if filename and not valid_name(filename):
         raise web.HTTPBadRequest(text="Invalid filename")
 
-    if "civitai.com" in urlparse(url).netloc:
-        url = add_query_token(url, civitai_token)
-
+    original_url = url
+    url = normalize_url(url)
     target_dir = MODEL_ROOT / mtype
     target_dir.mkdir(parents=True, exist_ok=True)
     if filename and (target_dir / filename).exists():
@@ -200,6 +302,11 @@ async def create_job(url, mtype, filename="", civitai_token="", hf_token=""):
         "type": mtype,
         "filename": filename or infer_filename(url),
         "target_dir": str(target_dir),
+        "original_url": original_url,
+        "download_url": url,
+        "final_path": "",
+        "bytes": 0,
+        "content_type": "",
         "log": [],
     }
     asyncio.create_task(run_download(job_id, url, target_dir, filename, hf_token))
@@ -209,48 +316,54 @@ async def create_job(url, mtype, filename="", civitai_token="", hf_token=""):
 async def run_download(job_id, url, target_dir, filename, hf_token):
     job = JOBS[job_id]
     job["status"] = "running"
-    headers = []
+    headers = {}
     if hf_token:
-        headers = ["-H", f"Authorization: Bearer {hf_token}"]
+        headers["Authorization"] = f"Bearer {hf_token}"
 
-    if filename:
-        tmp = f"{filename}.part"
-        command = [
-            "bash",
-            "-lc",
-            "curl --fail --location --continue-at - --retry 5 --retry-delay 3 "
-            + " ".join(shlex.quote(x) for x in headers)
-            + f" --output {shlex.quote(tmp)} {shlex.quote(url)} && mv {shlex.quote(tmp)} {shlex.quote(filename)}",
-        ]
-    else:
-        command = [
-            "curl",
-            "--fail",
-            "--location",
-            "--remote-name",
-            "--remote-header-name",
-            "--retry",
-            "5",
-            "--retry-delay",
-            "3",
-            *headers,
-            url,
-        ]
+    timeout = ClientTimeout(total=None, connect=30, sock_connect=30, sock_read=120)
+    try:
+        async with ClientSession(timeout=timeout) as session:
+            job["log"].append(f"URL: {redact_url(job['original_url'])}\n")
+            if job["original_url"] != url:
+                job["log"].append(f"Normalized URL: {redact_url(url)}\n")
 
-    job["log"].append("$ " + " ".join(shlex.quote(x) for x in command) + "\n\n")
-    proc = await asyncio.create_subprocess_exec(
-        *command,
-        cwd=str(target_dir),
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.STDOUT,
-    )
-    assert proc.stdout
-    async for raw in proc.stdout:
-        job["log"].append(raw.decode(errors="replace"))
-        job["log"] = job["log"][-300:]
-    code = await proc.wait()
-    job["status"] = "done" if code == 0 else "failed"
-    job["log"].append(f"\nExit code: {code}\n")
+            info = await preflight(session, url, hf_token)
+            job["content_type"] = info["content_type"]
+            resolved_name = safe_filename(filename or info["filename"] or infer_filename(info["final_url"]) or infer_filename(url))
+            job["filename"] = resolved_name
+            target = target_dir / resolved_name
+            tmp = target_dir / f"{resolved_name}.part"
+            if target.exists():
+                raise FileExistsError(f"Target already exists: {target}")
+
+            job["final_path"] = str(target)
+            if info["content_length"]:
+                job["log"].append(f"Expected size: {info['content_length']} bytes\n")
+            if info["content_type"]:
+                job["log"].append(f"Content-Type: {info['content_type']}\n")
+            job["log"].append(f"Saving to: {target}\n\n")
+
+            async with session.get(url, headers=headers, allow_redirects=True) as response:
+                response.raise_for_status()
+                content_type = response.headers.get("Content-Type", info["content_type"])
+                job["content_type"] = content_type
+                with tmp.open("wb") as handle:
+                    async for chunk in response.content.iter_chunked(1024 * 1024):
+                        handle.write(chunk)
+                        job["bytes"] += len(chunk)
+                        if job["bytes"] % (50 * 1024 * 1024) < len(chunk):
+                            job["log"].append(f"Downloaded {job['bytes']:,} bytes\n")
+                            job["log"] = job["log"][-300:]
+
+            validate_download(tmp, job["content_type"], target.name)
+            tmp.rename(target)
+            job["status"] = "done"
+            job["log"].append(f"\nDownloaded {job['bytes']:,} bytes\nValidation: passed\n")
+    except Exception as exc:
+        job["status"] = "failed"
+        job["log"].append(f"\nError: {exc}\n")
+        if "tmp" in locals() and tmp.exists():
+            tmp.unlink()
 
 
 async def job_page(request):
@@ -274,73 +387,9 @@ async def api_download(request):
         url=(data.get("url") or "").strip(),
         mtype=(data.get("type") or "checkpoints").strip(),
         filename=(data.get("filename") or "").strip(),
-        civitai_token=(data.get("civitai_token") or "").strip(),
         hf_token=(data.get("hf_token") or "").strip(),
     )
     return web.json_response({"ok": True, "job": f"/job/{job_id}"})
-
-
-async def userscript(request):
-    token = request.query.get("token", "")
-    receiver = f"{request.scheme}://{request.host}"
-    script = f"""// ==UserScript==
-// @name         Civitai to ComfyUI GPU Downloader
-// @namespace    local.comfyui.model.downloader
-// @version      0.1
-// @description  Forward Civitai model download links to your GPU PC instead of downloading on this browser machine.
-// @match        https://civitai.com/*
-// @grant        GM_xmlhttpRequest
-// @grant        GM_getValue
-// @grant        GM_setValue
-// @grant        GM_registerMenuCommand
-// @connect      {request.host.split(':')[0]}
-// ==/UserScript==
-(function () {{
-  const RECEIVER = {receiver!r};
-  const TOKEN = {token!r};
-  const DEFAULT_TYPE = "checkpoints";
-
-  GM_registerMenuCommand("Set Civitai API token for GPU downloads", function () {{
-    const current = GM_getValue("civitaiToken", "");
-    const next = prompt("Civitai API token for gated downloads", current);
-    if (next !== null) GM_setValue("civitaiToken", next.trim());
-  }});
-
-  function modelTypeFromText(text) {{
-    const t = (text || "").toLowerCase();
-    if (t.includes("lora") || t.includes("lycoris")) return "loras";
-    if (t.includes("vae")) return "vae";
-    if (t.includes("controlnet")) return "controlnet";
-    if (t.includes("embedding")) return "embeddings";
-    return DEFAULT_TYPE;
-  }}
-
-  function send(url, type) {{
-    GM_xmlhttpRequest({{
-      method: "POST",
-      url: RECEIVER + "/api/download",
-      headers: {{ "Content-Type": "application/json" }},
-      data: JSON.stringify({{ token: TOKEN, url, type, civitai_token: GM_getValue("civitaiToken", "") }}),
-      onload: function (res) {{
-        if (res.status >= 200 && res.status < 300) alert("Sent to GPU downloader");
-        else alert("GPU downloader rejected it: " + res.status + "\\n" + res.responseText);
-      }},
-      onerror: function () {{ alert("Could not reach GPU downloader at " + RECEIVER); }}
-    }});
-  }}
-
-  document.addEventListener("click", function (event) {{
-    const link = event.target.closest("a[href]");
-    if (!link) return;
-    const href = link.href;
-    if (!href.includes("civitai.com/api/download/models/")) return;
-    event.preventDefault();
-    event.stopPropagation();
-    send(href, modelTypeFromText(document.body.innerText));
-  }}, true);
-}})();
-"""
-    return web.Response(text=script, content_type="application/javascript")
 
 
 def main():
@@ -351,7 +400,6 @@ def main():
             web.post("/download", download),
             web.get("/job/{job_id}", job_page),
             web.post("/api/download", api_download),
-            web.get("/civitai.user.js", userscript),
         ]
     )
     web.run_app(app, host=HOST, port=PORT)

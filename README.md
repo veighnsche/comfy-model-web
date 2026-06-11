@@ -1,10 +1,10 @@
 # Comfy Model Web
 
-A tiny WebUI for downloading Civitai, Hugging Face, or direct model URLs onto the machine that runs ComfyUI.
+A tiny WebUI for downloading model URLs onto the machine that runs ComfyUI.
 
 It is meant for the common two-machine setup:
 
-- browse Civitai on a remote laptop or workstation
+- browse model sites on a remote laptop or workstation
 - run ComfyUI on a Linux GPU box
 - download models directly onto the GPU box instead of downloading remotely and copying files afterward
 
@@ -13,17 +13,17 @@ It is meant for the common two-machine setup:
 - Backend: Python 3
 - Web framework: `aiohttp`
 - Frontend: server-rendered HTML and CSS, no build step
-- Downloader: `curl`
-- Browser helper: generated Tampermonkey/Violentmonkey userscript
+- Downloader: Python streaming HTTP client via `aiohttp`
 - Service manager: optional `systemd --user`
 
 ## Features
 
 - Paste a model URL and choose the ComfyUI model folder.
-- Supports Civitai API tokens and Hugging Face bearer tokens.
-- Uses `curl` retries and resume support when a filename is provided.
+- Converts Hugging Face `/blob/` file URLs to `/resolve/` download URLs.
+- Supports Hugging Face bearer tokens.
 - Can infer filenames from `Content-Disposition` headers when no filename is provided.
-- Serves a Civitai userscript that forwards Civitai download links to the GPU box.
+- Rejects obvious HTML, JSON, XML, and text responses saved as model files.
+- Validates basic `.safetensors` file structure before marking a job successful.
 
 ## Run
 
@@ -42,6 +42,13 @@ Open:
 
 ```text
 http://GPU_PC_IP:8199
+```
+
+## Test
+
+```bash
+python3 -m pip install -r requirements-dev.txt
+python3 -m pytest
 ```
 
 ## Configuration
@@ -97,4 +104,4 @@ sudo firewall-cmd --reload
 
 This app can download arbitrary URLs to your model folders. Keep it on your LAN, VPN, or Tailscale network. Do not expose it to the public internet without adding real authentication and TLS.
 
-The app token protects the form and userscript API from casual cross-site posts, but it is not a full internet-facing auth system.
+The app token protects the form and API from casual cross-site posts, but it is not a full internet-facing auth system.
