@@ -1,0 +1,13 @@
+[Unit]
+Description=ComfyUI model downloader WebUI
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/vince/ai/apps/comfy-model-web
+ExecStart=/home/vince/ai/apps/ComfyUI/.venv/bin/python /home/vince/ai/apps/comfy-model-web/server.py
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target
